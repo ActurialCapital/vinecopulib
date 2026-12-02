@@ -173,15 +173,56 @@ ParBicop::fit(const Eigen::MatrixXd& data,
 
   tools_optimization::Optimizer optimizer;
   auto newpars = optimizer.optimize(initial_parameters, lb, ub, objective);
+  double loglik_max = optimizer.get_objective_max();
 
-  // check if fit is reasonable, otherwise increase search interval
-  // and refit
-  if (tools_stl::is_member(family_, bicop_families::one_par) &&
-      (optimizer.get_objective_max() < -0.1)) {
-    newpars = optimizer.optimize(initial_parameters,
-                                 get_parameters_lower_bounds(),
-                                 get_parameters_upper_bounds(),
-                                 objective);
+  // refits from `start` within [lower, upper], kept only if the
+  // log-likelihood improves
+  auto refit = [&](const Eigen::VectorXd& start,
+                   const Eigen::VectorXd& lower,
+                   const Eigen::VectorXd& upper) {
+    auto pars = optimizer.optimize(start, lower, upper, objective);
+    if (optimizer.get_objective_max() > loglik_max) {
+      newpars = pars;
+      loglik_max = optimizer.get_objective_max();
+    }
+  };
+
+  if (tools_stl::is_member(family_, bicop_families::one_par)) {
+    // the search interval was narrowed around Kendall's tau
+    // (adjust_parameters_bounds). Refit on the family's bounds if the fit is
+    // poor, or if the optimum sits on an edge of the narrowed interval that
+    // is not a bound of the family: the maximum then lies outside it.
+    auto lb_family = get_parameters_lower_bounds();
+    auto ub_family = get_parameters_upper_bounds();
+    double tol = 1e-4 * (ub(0) - lb(0));
+    bool at_edge = ((newpars(0) - lb(0) < tol) && (lb(0) > lb_family(0))) ||
+                   ((ub(0) - newpars(0) < tol) && (ub(0) < ub_family(0)));
+    if ((loglik_max < -0.1) || at_edge) {
+      refit(initial_parameters, lb_family, ub_family);
+    }
+  } else if (newpars.size() > 1) {
+    // BFGS works on bound-transformed coordinates whose gradient vanishes
+    // near a bound, so it can stop short when a parameter approaches one
+    // (e.g. BB8 with delta near 1). Restart once with those parameters moved
+    // inside the box.
+    Eigen::VectorXd start = newpars;
+    bool near_bound = false;
+    for (Eigen::Index i = 0; i < newpars.size(); ++i) {
+      double range = ub(i) - lb(i);
+      if (!std::isfinite(range)) {
+        continue;
+      }
+      if (newpars(i) - lb(i) < 0.01 * range) {
+        start(i) = lb(i) + 0.05 * range;
+        near_bound = true;
+      } else if (ub(i) - newpars(i) < 0.01 * range) {
+        start(i) = ub(i) - 0.05 * range;
+        near_bound = true;
+      }
+    }
+    if (near_bound) {
+      refit(start, lb, ub);
+    }
   }
 
   // finalize fitted model
@@ -193,7 +234,7 @@ ParBicop::fit(const Eigen::MatrixXd& data,
   }
 
   set_parameters(newpars);
-  set_loglik(optimizer.get_objective_max());
+  set_loglik(loglik_max);
 }
 
 //! ensures that starting values are sufficiently separated from bounds
