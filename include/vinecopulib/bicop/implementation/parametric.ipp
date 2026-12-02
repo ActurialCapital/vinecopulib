@@ -187,41 +187,121 @@ ParBicop::fit(const Eigen::MatrixXd& data,
     }
   };
 
-  if (tools_stl::is_member(family_, bicop_families::one_par)) {
-    // the search interval was narrowed around Kendall's tau
-    // (adjust_parameters_bounds). Refit on the family's bounds if the fit is
-    // poor, or if the optimum sits on an edge of the narrowed interval that
-    // is not a bound of the family: the maximum then lies outside it.
-    auto lb_family = get_parameters_lower_bounds();
-    auto ub_family = get_parameters_upper_bounds();
-    double tol = 1e-4 * (ub(0) - lb(0));
-    bool at_edge = ((newpars(0) - lb(0) < tol) && (lb(0) > lb_family(0))) ||
-                   ((ub(0) - newpars(0) < tol) && (ub(0) < ub_family(0)));
-    if ((loglik_max < -0.1) || at_edge) {
-      refit(initial_parameters, lb_family, ub_family);
-    }
-  } else if (newpars.size() > 1) {
-    // BFGS works on bound-transformed coordinates whose gradient vanishes
-    // near a bound, so it can stop short when a parameter approaches one
-    // (e.g. BB8 with delta near 1). Restart once with those parameters moved
-    // inside the box.
-    Eigen::VectorXd start = newpars;
-    bool near_bound = false;
+  if (method == "mle") {
+    // All checks below compare log-likelihood values only: the analytic score
+    // can be unreliable close to a bound (e.g. BB8's delta near 1).
+    Eigen::VectorXd no_grad;
+    Eigen::VectorXd lo = lb, hi = ub; // the search box, possibly widened below
+    Eigen::VectorXd lb_family = get_parameters_lower_bounds();
+    Eigen::VectorXd ub_family = get_parameters_upper_bounds();
+    bool one_par = tools_stl::is_member(family_, bicop_families::one_par);
+
+    // (1) adjust_parameters_bounds narrows the box (around Kendall's tau for
+    // one-parameter families, a fixed box for Tawn). If the fit ends within 1%
+    // of an edge that is not a bound of the family, probe one step (0.1% of
+    // the width) outside it, and refit on the family's bounds if the
+    // log-likelihood there is higher: the maximum lies outside the box.
+    bool widen = one_par && (loglik_max < -0.1);
+    double margin = 1e-9 * (1 + std::fabs(loglik_max)); // rounding noise
+    Eigen::VectorXd outside = newpars;
     for (Eigen::Index i = 0; i < newpars.size(); ++i) {
-      double range = ub(i) - lb(i);
-      if (!std::isfinite(range)) {
+      // an edge closer to a family bound than 10x the 1-d search's shrink of
+      // its bracket (1e-6) counts as that bound: near independence, Gumbel's
+      // and Joe's windows start at 1 + 1e-10 and 1 + 1e-6
+      double width = hi(i) - lo(i);
+      double same = std::max(1e-6 * width, 1e-5);
+      Eigen::VectorXd probe = newpars;
+      if ((lo(i) - lb_family(i) > same) && (newpars(i) - lo(i) < 0.01 * width)) {
+        probe(i) = std::max(lo(i) - 0.001 * width, (lo(i) + lb_family(i)) / 2);
+      } else if ((ub_family(i) - hi(i) > same) &&
+                 (hi(i) - newpars(i) < 0.01 * width)) {
+        probe(i) = std::min(hi(i) + 0.001 * width, (hi(i) + ub_family(i)) / 2);
+      } else {
         continue;
       }
-      if (newpars(i) - lb(i) < 0.01 * range) {
-        start(i) = lb(i) + 0.05 * range;
-        near_bound = true;
-      } else if (ub(i) - newpars(i) < 0.01 * range) {
-        start(i) = ub(i) - 0.05 * range;
-        near_bound = true;
+      if (objective(probe, no_grad) > loglik_max + margin) {
+        outside(i) = probe(i);
+        widen = true;
       }
     }
-    if (near_bound) {
-      refit(start, lb, ub);
+    if (widen) {
+      lo = lb_family;
+      hi = ub_family;
+      refit(one_par ? initial_parameters : outside, lo, hi);
+    }
+
+    if (newpars.size() > 1) {
+      // BFGS works on bound-transformed coordinates whose gradient vanishes
+      // near a bound. If a parameter ends within 1% of a bound:
+      // (2) the fit may have stalled (e.g. BB8 with delta near 1): if a step
+      //     of 0.1% of the range (inward for a parameter near a bound, either
+      //     way for the others) raises the log-likelihood, restart with all
+      //     near-bound parameters 5% inside, and with only the stalled ones;
+      // (3) the likelihood can also peak at the opposite bound (e.g. BB7 with
+      //     theta at either end): restart from 5% inside that bound if the
+      //     log-likelihood there is already higher.
+      // -1: near the lower bound, 1: near the upper bound, 0: neither
+      auto bound_side = [&](const Eigen::VectorXd& pars, Eigen::Index i) {
+        double range = hi(i) - lo(i);
+        if (!std::isfinite(range)) {
+          return 0;
+        }
+        if (pars(i) - lo(i) < 0.01 * range) {
+          return -1;
+        }
+        return (hi(i) - pars(i) < 0.01 * range) ? 1 : 0;
+      };
+      auto inside = [&](Eigen::Index i, int side) {
+        double range = hi(i) - lo(i);
+        return (side < 0) ? lo(i) + 0.05 * range : hi(i) - 0.05 * range;
+      };
+      auto raises = [&](Eigen::Index i, double step) {
+        Eigen::VectorXd pars = newpars;
+        pars(i) += step;
+        return objective(pars, no_grad) > loglik_max;
+      };
+
+      bool near_any = false;
+      for (Eigen::Index i = 0; i < newpars.size(); ++i) {
+        near_any = near_any || (bound_side(newpars, i) != 0);
+      }
+      if (near_any) {
+        Eigen::VectorXd all_inside = newpars, stalled_inside = newpars;
+        bool stalled = false;
+        for (Eigen::Index i = 0; i < newpars.size(); ++i) {
+          int side = bound_side(newpars, i);
+          double step = 0.001 * (hi(i) - lo(i));
+          if (side != 0) {
+            all_inside(i) = inside(i, side);
+            if (raises(i, -side * step)) {
+              stalled_inside(i) = inside(i, side);
+              stalled = true;
+            }
+          } else if (std::isfinite(step)) {
+            stalled = stalled || raises(i, step) || raises(i, -step);
+          }
+        }
+        if (stalled) {
+          // either restart can be the one that escapes (BB8 on our data)
+          refit(all_inside, lo, hi);
+          if (stalled_inside != all_inside) {
+            refit(stalled_inside, lo, hi);
+          }
+        }
+
+        Eigen::VectorXd fitted = newpars;
+        for (Eigen::Index i = 0; i < fitted.size(); ++i) {
+          int side = bound_side(fitted, i);
+          if (side == 0) {
+            continue;
+          }
+          Eigen::VectorXd probe = fitted;
+          probe(i) = inside(i, -side);
+          if (objective(probe, no_grad) > loglik_max) {
+            refit(probe, lo, hi);
+          }
+        }
+      }
     }
   }
 
